@@ -415,6 +415,79 @@ async def main():
                     "required": ["criteria", "updates"],
                     "additionalProperties": False
                 }
+            ),
+            # Position-based wiring tools for unannotated components
+            Tool(
+                name="list_components_detailed",
+                description="List all components with UUIDs and positions for precise identification. Use this to find component positions before using position-based tools.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False
+                }
+            ),
+            Tool(
+                name="get_component_pins_by_position",
+                description="Get pins for component at specific position. Use position instead of reference because unannotated components (U?, R?, etc.) share the same reference. Returns pin numbers and their absolute positions.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number", "description": "Component X position (from list_components_detailed)"},
+                        "y": {"type": "number", "description": "Component Y position (from list_components_detailed)"},
+                        "tolerance": {"type": "number", "description": "Position tolerance (default: 1.0)"}
+                    },
+                    "required": ["x", "y"],
+                    "additionalProperties": False
+                }
+            ),
+            Tool(
+                name="connect_pins_with_wire",
+                description="Connect two component pins with direct wire(s), auto-routing with L-shaped path. WARNING: May cause shorts if wires cross existing wires. Use connect_pins_with_label instead for complex schematics.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "comp1_pos": {"type": "array", "items": {"type": "number"}, "description": "[x, y] position of first component"},
+                        "pin1": {"type": "string", "description": "First component pin number"},
+                        "comp2_pos": {"type": "array", "items": {"type": "number"}, "description": "[x, y] position of second component"},
+                        "pin2": {"type": "string", "description": "Second component pin number"}
+                    },
+                    "required": ["comp1_pos", "pin1", "comp2_pos", "pin2"],
+                    "additionalProperties": False
+                }
+            ),
+            Tool(
+                name="connect_pins_with_label",
+                description="Connect component pins using net labels (no physical wire). Auto-rotates labels to match pin orientation. Use same net_name on different pins to connect them electrically. To add a single label to one pin, use the same component for both positions. Preferred over wires to avoid crossing/shorting issues.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "comp1_pos": {"type": "array", "items": {"type": "number"}, "description": "[x, y] position of first component"},
+                        "pin1": {"type": "string", "description": "First component pin number"},
+                        "comp2_pos": {"type": "array", "items": {"type": "number"}, "description": "[x, y] position of second component"},
+                        "pin2": {"type": "string", "description": "Second component pin number"},
+                        "net_name": {"type": "string", "description": "Net name for the label (auto-generated if not provided). Same net_name = electrically connected"}
+                    },
+                    "required": ["comp1_pos", "pin1", "comp2_pos", "pin2"],
+                    "additionalProperties": False
+                }
+            ),
+            Tool(
+                name="list_wires",
+                description="List all wires in the schematic with their coordinates and UUIDs",
+                inputSchema={
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False
+                }
+            ),
+            Tool(
+                name="list_labels",
+                description="List all labels in the schematic with their net names and positions",
+                inputSchema={
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False
+                }
             )
         ]
     
@@ -1335,16 +1408,16 @@ async def main():
                         type="text",
                         text="❌ No schematic loaded. Create or load a schematic first."
                     )]
-                
+
                 criteria = arguments.get("criteria")
                 updates = arguments.get("updates")
-                
+
                 if not criteria or not updates:
                     return [TextContent(
                         type="text",
                         text="❌ criteria and updates parameters are required"
                     )]
-                
+
                 try:
                     updated_count = current_schematic.components.bulk_update(
                         criteria=criteria, updates=updates
@@ -1358,7 +1431,328 @@ async def main():
                         type="text",
                         text=f"❌ Error bulk updating components: {str(e)}"
                     )]
-            
+
+            # Position-based wiring tools
+            elif name == "list_components_detailed":
+                if current_schematic is None:
+                    return [TextContent(
+                        type="text",
+                        text="❌ No schematic loaded. Create or load a schematic first."
+                    )]
+
+                components = list(current_schematic.components)
+
+                if not components:
+                    return [TextContent(
+                        type="text",
+                        text="No components in the current schematic."
+                    )]
+
+                result_text = f"Components in schematic ({len(components)} total):\n\n"
+                for comp in components:
+                    result_text += f"• {comp.reference} ({comp.lib_id}) = {comp.value}\n"
+                    result_text += f"  Position: ({comp.position.x:.2f}, {comp.position.y:.2f})\n"
+                    if hasattr(comp, '_data') and hasattr(comp._data, 'uuid'):
+                        result_text += f"  UUID: {comp._data.uuid}\n"
+
+                return [TextContent(type="text", text=result_text)]
+
+            elif name == "get_component_pins_by_position":
+                if current_schematic is None:
+                    return [TextContent(
+                        type="text",
+                        text="❌ No schematic loaded. Create or load a schematic first."
+                    )]
+
+                x = arguments.get("x")
+                y = arguments.get("y")
+                tolerance = arguments.get("tolerance", 1.0)
+
+                if x is None or y is None:
+                    return [TextContent(
+                        type="text",
+                        text="❌ x and y coordinates are required"
+                    )]
+
+                # Find component at this position
+                target_comp = None
+                for comp in current_schematic.components:
+                    if abs(comp.position.x - x) <= tolerance and abs(comp.position.y - y) <= tolerance:
+                        target_comp = comp
+                        break
+
+                if not target_comp:
+                    return [TextContent(
+                        type="text",
+                        text=f"❌ No component found at position ({x}, {y}) with tolerance {tolerance}"
+                    )]
+
+                try:
+                    # Use pin_utils directly with the component object
+                    from kicad_sch_api.core.pin_utils import list_component_pins as get_pins
+                    pins = get_pins(target_comp)
+                    if pins:
+                        pins_text = f"📍 {target_comp.reference} at ({x}, {y}) pins:\n\n"
+                        for pin_num, pin_pos in pins:
+                            pins_text += f"• Pin {pin_num}: ({pin_pos.x:.3f}, {pin_pos.y:.3f})\n"
+                        return [TextContent(type="text", text=pins_text)]
+                    else:
+                        return [TextContent(
+                            type="text",
+                            text=f"❌ No pins found for component at ({x}, {y})"
+                        )]
+                except Exception as e:
+                    return [TextContent(
+                        type="text",
+                        text=f"❌ Error listing pins: {str(e)}"
+                    )]
+
+            elif name == "connect_pins_with_wire":
+                if current_schematic is None:
+                    return [TextContent(
+                        type="text",
+                        text="❌ No schematic loaded. Create or load a schematic first."
+                    )]
+
+                comp1_pos = arguments.get("comp1_pos")
+                pin1 = arguments.get("pin1")
+                comp2_pos = arguments.get("comp2_pos")
+                pin2 = arguments.get("pin2")
+
+                if not all([comp1_pos, pin1, comp2_pos, pin2]):
+                    return [TextContent(
+                        type="text",
+                        text="❌ comp1_pos, pin1, comp2_pos, and pin2 parameters are required"
+                    )]
+
+                if len(comp1_pos) != 2 or len(comp2_pos) != 2:
+                    return [TextContent(
+                        type="text",
+                        text="❌ Positions must be [x, y] coordinates"
+                    )]
+
+                try:
+                    # Find components at positions
+                    from kicad_sch_api.core.pin_utils import list_component_pins as get_pins, get_component_pin_info
+
+                    comp1 = None
+                    comp2 = None
+                    tolerance = 1.0
+
+                    for comp in current_schematic.components:
+                        if abs(comp.position.x - comp1_pos[0]) <= tolerance and abs(comp.position.y - comp1_pos[1]) <= tolerance:
+                            comp1 = comp
+                        if abs(comp.position.x - comp2_pos[0]) <= tolerance and abs(comp.position.y - comp2_pos[1]) <= tolerance:
+                            comp2 = comp
+
+                    if not comp1:
+                        return [TextContent(type="text", text=f"❌ No component found at position {comp1_pos}")]
+                    if not comp2:
+                        return [TextContent(type="text", text=f"❌ No component found at position {comp2_pos}")]
+
+                    # Get pin positions
+                    pin1_info = get_component_pin_info(comp1, pin1)
+                    pin2_info = get_component_pin_info(comp2, pin2)
+
+                    if not pin1_info:
+                        return [TextContent(type="text", text=f"❌ Pin {pin1} not found on component at {comp1_pos}")]
+                    if not pin2_info:
+                        return [TextContent(type="text", text=f"❌ Pin {pin2} not found on component at {comp2_pos}")]
+
+                    pin1_pos, _ = pin1_info
+                    pin2_pos, _ = pin2_info
+
+                    # Create L-shaped wire path
+                    wire_uuids = []
+
+                    # First segment: horizontal from pin1 to midpoint
+                    mid_x = (pin1_pos.x + pin2_pos.x) / 2
+                    wire_uuid1 = current_schematic.add_wire(
+                        start=(pin1_pos.x, pin1_pos.y),
+                        end=(mid_x, pin1_pos.y)
+                    )
+                    wire_uuids.append(wire_uuid1)
+
+                    # Second segment: vertical
+                    wire_uuid2 = current_schematic.add_wire(
+                        start=(mid_x, pin1_pos.y),
+                        end=(mid_x, pin2_pos.y)
+                    )
+                    wire_uuids.append(wire_uuid2)
+
+                    # Third segment: horizontal to pin2
+                    wire_uuid3 = current_schematic.add_wire(
+                        start=(mid_x, pin2_pos.y),
+                        end=(pin2_pos.x, pin2_pos.y)
+                    )
+                    wire_uuids.append(wire_uuid3)
+
+                    return [TextContent(
+                        type="text",
+                        text=f"✅ Connected {comp1.reference}:{pin1} to {comp2.reference}:{pin2} with {len(wire_uuids)} wire segments"
+                    )]
+                except Exception as e:
+                    return [TextContent(
+                        type="text",
+                        text=f"❌ Error connecting pins with wire: {str(e)}"
+                    )]
+
+            elif name == "connect_pins_with_label":
+                if current_schematic is None:
+                    return [TextContent(
+                        type="text",
+                        text="❌ No schematic loaded. Create or load a schematic first."
+                    )]
+
+                comp1_pos = arguments.get("comp1_pos")
+                pin1 = arguments.get("pin1")
+                comp2_pos = arguments.get("comp2_pos")
+                pin2 = arguments.get("pin2")
+                net_name = arguments.get("net_name")
+
+                if not all([comp1_pos, pin1, comp2_pos, pin2]):
+                    return [TextContent(
+                        type="text",
+                        text="❌ comp1_pos, pin1, comp2_pos, and pin2 parameters are required"
+                    )]
+
+                if len(comp1_pos) != 2 or len(comp2_pos) != 2:
+                    return [TextContent(
+                        type="text",
+                        text="❌ Positions must be [x, y] coordinates"
+                    )]
+
+                try:
+                    from kicad_sch_api.core.pin_utils import get_component_pin_info
+
+                    comp1 = None
+                    comp2 = None
+                    tolerance = 1.0
+
+                    for comp in current_schematic.components:
+                        if abs(comp.position.x - comp1_pos[0]) <= tolerance and abs(comp.position.y - comp1_pos[1]) <= tolerance:
+                            comp1 = comp
+                        if abs(comp.position.x - comp2_pos[0]) <= tolerance and abs(comp.position.y - comp2_pos[1]) <= tolerance:
+                            comp2 = comp
+
+                    if not comp1:
+                        return [TextContent(type="text", text=f"❌ No component found at position {comp1_pos}")]
+                    if not comp2:
+                        return [TextContent(type="text", text=f"❌ No component found at position {comp2_pos}")]
+
+                    # Get pin info (position and rotation)
+                    pin1_info = get_component_pin_info(comp1, pin1)
+                    pin2_info = get_component_pin_info(comp2, pin2)
+
+                    if not pin1_info:
+                        return [TextContent(type="text", text=f"❌ Pin {pin1} not found on component at {comp1_pos}")]
+                    if not pin2_info:
+                        return [TextContent(type="text", text=f"❌ Pin {pin2} not found on component at {comp2_pos}")]
+
+                    pin1_pos, pin1_rotation = pin1_info
+                    pin2_pos, pin2_rotation = pin2_info
+
+                    # Auto-generate net name if not provided
+                    if not net_name:
+                        net_name = f"NET_{comp1.reference}_{pin1}"
+
+                    # Helper function to get label params based on pin rotation
+                    def get_label_params_from_rotation(rotation):
+                        """Determine label justification and rotation based on pin rotation."""
+                        rotation = rotation % 360
+                        if rotation == 0:      # Pin faces right
+                            return "right", "bottom", 0      # Horizontal text extends right
+                        elif rotation == 90:   # Pin faces down
+                            return "right", "bottom", 90     # Vertical text extends down
+                        elif rotation == 180:  # Pin faces left
+                            return "left", "bottom", 0       # Horizontal text extends left
+                        elif rotation == 270:  # Pin faces up
+                            return "left", "top", 90         # Vertical text extends up
+                        else:
+                            return "left", "bottom", 0
+
+                    label_uuids = []
+
+                    # Add label to first pin
+                    justify_h1, justify_v1, label_rot1 = get_label_params_from_rotation(pin1_rotation)
+                    label1_uuid = current_schematic.add_label(
+                        text=net_name,
+                        position=(pin1_pos.x, pin1_pos.y),
+                        rotation=label_rot1,
+                        justify_h=justify_h1,
+                        justify_v=justify_v1
+                    )
+                    label_uuids.append(label1_uuid)
+
+                    # Add label to second pin (only if different position)
+                    if abs(pin1_pos.x - pin2_pos.x) > 0.1 or abs(pin1_pos.y - pin2_pos.y) > 0.1:
+                        justify_h2, justify_v2, label_rot2 = get_label_params_from_rotation(pin2_rotation)
+                        label2_uuid = current_schematic.add_label(
+                            text=net_name,
+                            position=(pin2_pos.x, pin2_pos.y),
+                            rotation=label_rot2,
+                            justify_h=justify_h2,
+                            justify_v=justify_v2
+                        )
+                        label_uuids.append(label2_uuid)
+
+                    return [TextContent(
+                        type="text",
+                        text=f"✅ Connected {comp1.reference}:{pin1} to {comp2.reference}:{pin2} with net label '{net_name}' ({len(label_uuids)} labels)"
+                    )]
+                except Exception as e:
+                    return [TextContent(
+                        type="text",
+                        text=f"❌ Error connecting pins with label: {str(e)}"
+                    )]
+
+            elif name == "list_wires":
+                if current_schematic is None:
+                    return [TextContent(
+                        type="text",
+                        text="❌ No schematic loaded. Create or load a schematic first."
+                    )]
+
+                wires = list(current_schematic.wires)
+
+                if not wires:
+                    return [TextContent(
+                        type="text",
+                        text="No wires in the current schematic."
+                    )]
+
+                result_text = f"Wires in schematic ({len(wires)} total):\n\n"
+                for wire in wires:
+                    points = wire.points
+                    if len(points) >= 2:
+                        result_text += f"• UUID: {wire.uuid}\n"
+                        result_text += f"  From: ({points[0].x:.2f}, {points[0].y:.2f})\n"
+                        result_text += f"  To: ({points[-1].x:.2f}, {points[-1].y:.2f})\n"
+
+                return [TextContent(type="text", text=result_text)]
+
+            elif name == "list_labels":
+                if current_schematic is None:
+                    return [TextContent(
+                        type="text",
+                        text="❌ No schematic loaded. Create or load a schematic first."
+                    )]
+
+                labels = list(current_schematic.labels)
+
+                if not labels:
+                    return [TextContent(
+                        type="text",
+                        text="No labels in the current schematic."
+                    )]
+
+                result_text = f"Labels in schematic ({len(labels)} total):\n\n"
+                for label in labels:
+                    result_text += f"• '{label.text}' at ({label.position.x:.2f}, {label.position.y:.2f})\n"
+                    result_text += f"  UUID: {label.uuid}\n"
+
+                return [TextContent(type="text", text=result_text)]
+
             else:
                 return [TextContent(
                     type="text",
