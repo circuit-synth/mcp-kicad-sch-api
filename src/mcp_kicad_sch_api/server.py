@@ -769,11 +769,15 @@ async def main():
                     info_text += f"• Components: {summary.get('component_count', 0)}\n"
                     info_text += f"• Modified: {summary.get('modified', False)}\n"
                     
-                    # Additional stats if available
+                    # Additional stats
                     if hasattr(current_schematic, 'wires'):
                         info_text += f"• Wires: {len(current_schematic.wires)}\n"
                     if hasattr(current_schematic, 'junctions'):
                         info_text += f"• Junctions: {len(current_schematic.junctions)}\n"
+                    labels = current_schematic._data.get('labels', [])
+                    info_text += f"• Labels: {len(labels)}\n"
+                    lib_syms = current_schematic._data.get('lib_symbols', {})
+                    info_text += f"• Library symbols: {len(lib_syms)}\n"
                     
                     return [TextContent(type="text", text=info_text)]
                 except Exception as e:

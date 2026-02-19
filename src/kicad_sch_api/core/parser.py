@@ -1,0 +1,1190 @@
+"""
+S-expression parser for KiCAD schematic files.
+
+This module provides robust parsing and writing capabilities for KiCAD's S-expression format,
+with exact format preservation and enhanced error handling.
+"""
+
+import logging
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import sexpdata
+
+from ..utils.validation import ValidationError, ValidationIssue
+from .formatter import ExactFormatter
+from .types import Junction, Label, Net, Point, SchematicSymbol, Wire
+
+logger = logging.getLogger(__name__)
+
+
+class SExpressionParser:
+    """
+    High-performance S-expression parser for KiCAD schematic files.
+
+    Features:
+    - Exact format preservation
+    - Enhanced error handling with detailed validation
+    - Optimized for large schematics
+    - Support for KiCAD 9 format
+    """
+
+    def __init__(self, preserve_format: bool = True):
+        """
+        Initialize the parser.
+
+        Args:
+            preserve_format: If True, preserve exact formatting when writing
+        """
+        self.preserve_format = preserve_format
+        self._formatter = ExactFormatter() if preserve_format else None
+        self._validation_issues = []
+        logger.info(f"S-expression parser initialized (format preservation: {preserve_format})")
+
+    def parse_file(self, filepath: Union[str, Path]) -> Dict[str, Any]:
+        """
+        Parse a KiCAD schematic file with comprehensive validation.
+
+        Args:
+            filepath: Path to the .kicad_sch file
+
+        Returns:
+            Parsed schematic data structure
+
+        Raises:
+            FileNotFoundError: If file doesn't exist
+            ValidationError: If parsing fails or validation issues found
+        """
+        filepath = Path(filepath)
+        if not filepath.exists():
+            raise FileNotFoundError(f"Schematic file not found: {filepath}")
+
+        logger.info(f"Parsing schematic file: {filepath}")
+
+        try:
+            # Read file content
+            with open(filepath, "r", encoding="utf-8") as f:
+                content = f.read()
+
+            # Parse S-expression
+            sexp_data = self.parse_string(content)
+
+            # Validate structure
+            self._validate_schematic_structure(sexp_data, filepath)
+
+            # Convert to internal format
+            schematic_data = self._sexp_to_schematic_data(sexp_data)
+            schematic_data["_original_content"] = content  # Store for format preservation
+            schematic_data["_file_path"] = str(filepath)
+
+            logger.info(
+                f"Successfully parsed schematic with {len(schematic_data.get('components', []))} components"
+            )
+            return schematic_data
+
+        except Exception as e:
+            logger.error(f"Error parsing {filepath}: {e}")
+            raise ValidationError(f"Failed to parse schematic: {e}") from e
+
+    def parse_string(self, content: str) -> Any:
+        """
+        Parse S-expression content from string.
+
+        Args:
+            content: S-expression string content
+
+        Returns:
+            Parsed S-expression data structure
+
+        Raises:
+            ValidationError: If parsing fails
+        """
+        try:
+            return sexpdata.loads(content)
+        except Exception as e:
+            raise ValidationError(f"Invalid S-expression format: {e}") from e
+
+    def write_file(self, schematic_data: Dict[str, Any], filepath: Union[str, Path]):
+        """
+        Write schematic data to file with exact format preservation.
+
+        Args:
+            schematic_data: Schematic data structure
+            filepath: Path to write to
+        """
+        filepath = Path(filepath)
+
+        # Convert internal format to S-expression
+        sexp_data = self._schematic_data_to_sexp(schematic_data)
+
+        # Format content
+        if self.preserve_format and "_original_content" in schematic_data:
+            # Use format-preserving writer
+            content = self._formatter.format_preserving_write(
+                sexp_data, schematic_data["_original_content"]
+            )
+        else:
+            # Standard S-expression formatting
+            content = self.dumps(sexp_data)
+
+        # Ensure directory exists
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+
+        # Write to file
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        logger.info(f"Schematic written to: {filepath}")
+
+    def dumps(self, data: Any, pretty: bool = True) -> str:
+        """
+        Convert S-expression data to string.
+
+        Args:
+            data: S-expression data structure
+            pretty: If True, format with proper indentation
+
+        Returns:
+            Formatted S-expression string
+        """
+        if pretty and self._formatter:
+            return self._formatter.format(data)
+        else:
+            return sexpdata.dumps(data)
+
+    def _validate_schematic_structure(self, sexp_data: Any, filepath: Path):
+        """Validate the basic structure of a KiCAD schematic."""
+        self._validation_issues.clear()
+
+        if not isinstance(sexp_data, list) or len(sexp_data) == 0:
+            self._validation_issues.append(
+                ValidationIssue("structure", "Invalid schematic format: not a list", "error")
+            )
+
+        # Check for kicad_sch header
+        if not (isinstance(sexp_data[0], sexpdata.Symbol) and str(sexp_data[0]) == "kicad_sch"):
+            self._validation_issues.append(
+                ValidationIssue("format", "Missing kicad_sch header", "error")
+            )
+
+        # Collect validation issues and raise if any errors found
+        errors = [issue for issue in self._validation_issues if issue.level == "error"]
+        if errors:
+            error_messages = [f"{issue.category}: {issue.message}" for issue in errors]
+            raise ValidationError(f"Validation failed: {'; '.join(error_messages)}")
+
+    def _sexp_to_schematic_data(self, sexp_data: List[Any]) -> Dict[str, Any]:
+        """Convert S-expression data to internal schematic format."""
+        schematic_data = {
+            "version": None,
+            "generator": None,
+            "generator_version": None,
+            "uuid": None,
+            "paper": None,
+            "title_block": {},
+            "components": [],
+            "wires": [],
+            "junctions": [],
+            "labels": [],
+            "nets": [],
+            "lib_symbols": {},
+            "sheet_instances": [],
+            "symbol_instances": [],
+            "embedded_fonts": None,
+            "_raw_elements": [],  # Passthrough for unknown element types
+        }
+
+        # Element types we explicitly parse
+        _KNOWN_TYPES = {
+            "version", "generator", "generator_version", "paper", "uuid",
+            "title_block", "symbol", "wire", "junction", "label",
+            "lib_symbols", "sheet_instances", "symbol_instances", "embedded_fonts",
+        }
+
+        # Process top-level elements
+        for item in sexp_data[1:]:  # Skip kicad_sch header
+            if not isinstance(item, list):
+                continue
+
+            if len(item) == 0:
+                continue
+
+            element_type = str(item[0]) if isinstance(item[0], sexpdata.Symbol) else None
+
+            if element_type == "version":
+                schematic_data["version"] = str(item[1]) if len(item) > 1 else None
+            elif element_type == "generator":
+                schematic_data["generator"] = item[1] if len(item) > 1 else None
+            elif element_type == "generator_version":
+                schematic_data["generator_version"] = item[1] if len(item) > 1 else None
+            elif element_type == "paper":
+                schematic_data["paper"] = item[1] if len(item) > 1 else None
+            elif element_type == "uuid":
+                schematic_data["uuid"] = item[1] if len(item) > 1 else None
+            elif element_type == "title_block":
+                schematic_data["title_block"] = self._parse_title_block(item)
+            elif element_type == "symbol":
+                component = self._parse_symbol(item)
+                if component:
+                    schematic_data["components"].append(component)
+            elif element_type == "wire":
+                wire = self._parse_wire(item)
+                if wire:
+                    schematic_data["wires"].append(wire)
+            elif element_type == "junction":
+                junction = self._parse_junction(item)
+                if junction:
+                    schematic_data["junctions"].append(junction)
+            elif element_type == "label":
+                label = self._parse_label(item)
+                if label:
+                    schematic_data["labels"].append(label)
+            elif element_type == "lib_symbols":
+                schematic_data["lib_symbols"] = self._parse_lib_symbols(item)
+            elif element_type == "sheet_instances":
+                schematic_data["sheet_instances"] = self._parse_sheet_instances(item)
+            elif element_type == "symbol_instances":
+                schematic_data["symbol_instances"] = self._parse_symbol_instances(item)
+            elif element_type == "embedded_fonts":
+                schematic_data["embedded_fonts"] = item[1] if len(item) > 1 else None
+            else:
+                # Preserve unknown elements (global_label, hierarchical_label,
+                # no_connect, bus, bus_entry, text, text_box, sheet, etc.)
+                # as raw S-expression data for lossless round-trip.
+                schematic_data["_raw_elements"].append(item)
+
+        return schematic_data
+
+    def _schematic_data_to_sexp(self, schematic_data: Dict[str, Any]) -> List[Any]:
+        """Convert internal schematic format to S-expression data."""
+        sexp_data = [sexpdata.Symbol("kicad_sch")]
+
+        # Add version and generator info
+        if schematic_data.get("version"):
+            sexp_data.append([sexpdata.Symbol("version"), int(schematic_data["version"])])
+        if schematic_data.get("generator"):
+            sexp_data.append([sexpdata.Symbol("generator"), schematic_data["generator"]])
+        if schematic_data.get("generator_version"):
+            sexp_data.append([sexpdata.Symbol("generator_version"), schematic_data["generator_version"]])
+        if schematic_data.get("uuid"):
+            sexp_data.append([sexpdata.Symbol("uuid"), schematic_data["uuid"]])
+        if schematic_data.get("paper"):
+            sexp_data.append([sexpdata.Symbol("paper"), schematic_data["paper"]])
+
+        # Add title block only if it has non-default content
+        title_block = schematic_data.get("title_block")
+        if title_block and any(title_block.get(key) for key in ["title", "company", "revision", "date", "comments"]):
+            sexp_data.append(self._title_block_to_sexp(title_block))
+
+        # Add lib_symbols (always include for KiCAD compatibility)
+        lib_symbols = schematic_data.get("lib_symbols", {})
+        sexp_data.append(self._lib_symbols_to_sexp(lib_symbols))
+
+        # Add components
+        for component in schematic_data.get("components", []):
+            sexp_data.append(self._symbol_to_sexp(component, schematic_data.get("uuid")))
+
+        # Add wires
+        for wire in schematic_data.get("wires", []):
+            sexp_data.append(self._wire_to_sexp(wire))
+
+        # Add junctions
+        for junction in schematic_data.get("junctions", []):
+            sexp_data.append(self._junction_to_sexp(junction))
+
+        # Add labels
+        for label in schematic_data.get("labels", []):
+            sexp_data.append(self._label_to_sexp(label))
+
+        # Add hierarchical labels
+        for hlabel in schematic_data.get("hierarchical_labels", []):
+            sexp_data.append(self._hierarchical_label_to_sexp(hlabel))
+
+        # Add hierarchical sheets
+        for sheet in schematic_data.get("sheets", []):
+            sexp_data.append(self._sheet_to_sexp(sheet, schematic_data.get("uuid")))
+
+        # Add text elements
+        for text in schematic_data.get("texts", []):
+            sexp_data.append(self._text_to_sexp(text))
+
+        # Add text boxes
+        for text_box in schematic_data.get("text_boxes", []):
+            sexp_data.append(self._text_box_to_sexp(text_box))
+
+        # Emit raw passthrough elements (global_label, hierarchical_label,
+        # no_connect, bus, bus_entry, text, text_box, sheet, etc.)
+        for raw_elem in schematic_data.get("_raw_elements", []):
+            sexp_data.append(raw_elem)
+
+        # Add sheet_instances (required by KiCAD)
+        sheet_instances = schematic_data.get("sheet_instances", [])
+        if sheet_instances:
+            sexp_data.append(self._sheet_instances_to_sexp(sheet_instances))
+
+        # Add symbol_instances (required by KiCAD)
+        symbol_instances = schematic_data.get("symbol_instances", [])
+        if symbol_instances or schematic_data.get("components"):
+            sexp_data.append([sexpdata.Symbol("symbol_instances")])
+
+        # Add embedded_fonts (required by KiCAD)
+        if schematic_data.get("embedded_fonts") is not None:
+            sexp_data.append([sexpdata.Symbol("embedded_fonts"), schematic_data["embedded_fonts"]])
+
+        return sexp_data
+
+    def _parse_title_block(self, item: List[Any]) -> Dict[str, Any]:
+        """Parse title block information."""
+        title_block = {}
+        for sub_item in item[1:]:
+            if isinstance(sub_item, list) and len(sub_item) >= 2:
+                key = str(sub_item[0]) if isinstance(sub_item[0], sexpdata.Symbol) else None
+                if key:
+                    title_block[key] = sub_item[1] if len(sub_item) > 1 else None
+        return title_block
+
+    def _parse_symbol(self, item: List[Any]) -> Optional[Dict[str, Any]]:
+        """Parse a symbol (component) definition."""
+        try:
+            symbol_data = {
+                "lib_id": None,
+                "position": Point(0, 0),
+                "rotation": 0,
+                "mirror": None,
+                "uuid": None,
+                "reference": None,
+                "value": None,
+                "footprint": None,
+                "properties": {},
+                "pins": [],
+                "in_bom": True,
+                "on_board": True,
+            }
+
+            for sub_item in item[1:]:
+                if not isinstance(sub_item, list) or len(sub_item) == 0:
+                    continue
+
+                element_type = (
+                    str(sub_item[0]) if isinstance(sub_item[0], sexpdata.Symbol) else None
+                )
+
+                if element_type == "lib_id":
+                    symbol_data["lib_id"] = sub_item[1] if len(sub_item) > 1 else None
+                elif element_type == "at":
+                    if len(sub_item) >= 3:
+                        symbol_data["position"] = Point(float(sub_item[1]), float(sub_item[2]))
+                        if len(sub_item) > 3:
+                            symbol_data["rotation"] = float(sub_item[3])
+                elif element_type == "uuid":
+                    symbol_data["uuid"] = sub_item[1] if len(sub_item) > 1 else None
+                elif element_type == "property":
+                    prop_data = self._parse_property(sub_item)
+                    if prop_data:
+                        prop_name = prop_data.get("name")
+                        if prop_name == "Reference":
+                            symbol_data["reference"] = prop_data.get("value")
+                        elif prop_name == "Value":
+                            symbol_data["value"] = prop_data.get("value")
+                        elif prop_name == "Footprint":
+                            symbol_data["footprint"] = prop_data.get("value")
+                        else:
+                            # Unescape quotes in property values when loading
+                            prop_value = prop_data.get("value")
+                            if prop_value:
+                                prop_value = str(prop_value).replace('\\"', '"')
+                            symbol_data["properties"][prop_name] = prop_value
+                elif element_type == "mirror":
+                    symbol_data["mirror"] = str(sub_item[1]) if len(sub_item) > 1 else None
+                elif element_type == "in_bom":
+                    symbol_data["in_bom"] = sub_item[1] == "yes" if len(sub_item) > 1 else True
+                elif element_type == "on_board":
+                    symbol_data["on_board"] = sub_item[1] == "yes" if len(sub_item) > 1 else True
+
+            return symbol_data
+
+        except Exception as e:
+            logger.warning(f"Error parsing symbol: {e}")
+            return None
+
+    def _parse_property(self, item: List[Any]) -> Optional[Dict[str, Any]]:
+        """Parse a property definition."""
+        if len(item) < 3:
+            return None
+
+        return {
+            "name": item[1] if len(item) > 1 else None,
+            "value": item[2] if len(item) > 2 else None,
+        }
+
+    def _parse_wire(self, item: List[Any]) -> Optional[Dict[str, Any]]:
+        """Parse a wire definition.
+
+        Format: (wire (pts (xy x1 y1) (xy x2 y2)) (stroke (width W) (type T)) (uuid "..."))
+        """
+        try:
+            wire_data = {
+                "points": [],
+                "stroke_width": 0,
+                "stroke_type": "default",
+                "uuid": None,
+            }
+
+            for sub_item in item[1:]:
+                if not isinstance(sub_item, list) or len(sub_item) == 0:
+                    continue
+                element_type = str(sub_item[0]) if isinstance(sub_item[0], sexpdata.Symbol) else None
+
+                if element_type == "pts":
+                    for pt in sub_item[1:]:
+                        if isinstance(pt, list) and len(pt) >= 3:
+                            pt_type = str(pt[0]) if isinstance(pt[0], sexpdata.Symbol) else None
+                            if pt_type == "xy":
+                                wire_data["points"].append({"x": float(pt[1]), "y": float(pt[2])})
+                elif element_type == "stroke":
+                    for stroke_sub in sub_item[1:]:
+                        if isinstance(stroke_sub, list) and len(stroke_sub) >= 2:
+                            sk = str(stroke_sub[0]) if isinstance(stroke_sub[0], sexpdata.Symbol) else None
+                            if sk == "width":
+                                wire_data["stroke_width"] = float(stroke_sub[1])
+                            elif sk == "type":
+                                wire_data["stroke_type"] = str(stroke_sub[1])
+                elif element_type == "uuid":
+                    wire_data["uuid"] = sub_item[1] if len(sub_item) > 1 else None
+
+            if len(wire_data["points"]) >= 2:
+                return wire_data
+            return None
+
+        except Exception as e:
+            logger.warning(f"Error parsing wire: {e}")
+            return None
+
+    def _parse_junction(self, item: List[Any]) -> Optional[Dict[str, Any]]:
+        """Parse a junction definition.
+
+        Format: (junction (at x y) (diameter D) (color R G B A) (uuid "..."))
+        """
+        try:
+            junction_data = {
+                "position": {"x": 0, "y": 0},
+                "diameter": 0,
+                "color": (0, 0, 0, 0),
+                "uuid": None,
+            }
+
+            for sub_item in item[1:]:
+                if not isinstance(sub_item, list) or len(sub_item) == 0:
+                    continue
+                element_type = str(sub_item[0]) if isinstance(sub_item[0], sexpdata.Symbol) else None
+
+                if element_type == "at" and len(sub_item) >= 3:
+                    junction_data["position"] = {"x": float(sub_item[1]), "y": float(sub_item[2])}
+                elif element_type == "diameter" and len(sub_item) >= 2:
+                    junction_data["diameter"] = float(sub_item[1])
+                elif element_type == "color" and len(sub_item) >= 5:
+                    junction_data["color"] = (
+                        int(sub_item[1]), int(sub_item[2]),
+                        int(sub_item[3]), int(sub_item[4]),
+                    )
+                elif element_type == "uuid":
+                    junction_data["uuid"] = sub_item[1] if len(sub_item) > 1 else None
+
+            return junction_data
+
+        except Exception as e:
+            logger.warning(f"Error parsing junction: {e}")
+            return None
+
+    def _parse_label(self, item: List[Any]) -> Optional[Dict[str, Any]]:
+        """Parse a label definition.
+
+        Format: (label "TEXT" (at x y angle) (effects (font (size S S)) (justify ...)) (uuid "..."))
+        """
+        try:
+            # item[1] is the label text
+            text = item[1] if len(item) > 1 else ""
+
+            label_data = {
+                "text": text,
+                "position": {"x": 0, "y": 0},
+                "rotation": 0,
+                "size": 1.27,
+                "uuid": None,
+            }
+
+            for sub_item in item[2:]:
+                if not isinstance(sub_item, list) or len(sub_item) == 0:
+                    continue
+                element_type = str(sub_item[0]) if isinstance(sub_item[0], sexpdata.Symbol) else None
+
+                if element_type == "at":
+                    if len(sub_item) >= 3:
+                        label_data["position"] = {"x": float(sub_item[1]), "y": float(sub_item[2])}
+                    if len(sub_item) >= 4:
+                        label_data["rotation"] = float(sub_item[3])
+                elif element_type == "effects":
+                    # Extract font size from effects
+                    for eff_sub in sub_item[1:]:
+                        if isinstance(eff_sub, list) and len(eff_sub) >= 1:
+                            eff_type = str(eff_sub[0]) if isinstance(eff_sub[0], sexpdata.Symbol) else None
+                            if eff_type == "font":
+                                for font_sub in eff_sub[1:]:
+                                    if isinstance(font_sub, list) and len(font_sub) >= 2:
+                                        ft = str(font_sub[0]) if isinstance(font_sub[0], sexpdata.Symbol) else None
+                                        if ft == "size":
+                                            label_data["size"] = float(font_sub[1])
+                elif element_type == "uuid":
+                    label_data["uuid"] = sub_item[1] if len(sub_item) > 1 else None
+
+            return label_data
+
+        except Exception as e:
+            logger.warning(f"Error parsing label: {e}")
+            return None
+
+    def _parse_lib_symbols(self, item: List[Any]) -> Dict[str, Any]:
+        """Parse lib_symbols section, storing raw S-expression data per symbol.
+
+        The lib_symbols section contains full symbol definitions. We store each
+        symbol's raw S-expression list keyed by its name, so round-trip saves
+        preserve the original data exactly.
+        """
+        lib_symbols = {}
+        for sub_item in item[1:]:
+            if isinstance(sub_item, list) and len(sub_item) >= 2:
+                sym_type = str(sub_item[0]) if isinstance(sub_item[0], sexpdata.Symbol) else None
+                if sym_type == "symbol":
+                    # sub_item[1] is the symbol name (e.g. "Device:R")
+                    symbol_name = sub_item[1] if isinstance(sub_item[1], str) else str(sub_item[1])
+                    lib_symbols[symbol_name] = sub_item  # store raw S-expression
+        return lib_symbols
+
+    # Conversion methods from internal format to S-expression
+    def _title_block_to_sexp(self, title_block: Dict[str, Any]) -> List[Any]:
+        """Convert title block to S-expression."""
+        sexp = [sexpdata.Symbol("title_block")]
+        
+        # Add standard fields
+        for key in ["title", "date", "rev", "company"]:
+            if key in title_block and title_block[key]:
+                sexp.append([sexpdata.Symbol(key), title_block[key]])
+        
+        # Add comments with special formatting
+        comments = title_block.get("comments", {})
+        if isinstance(comments, dict):
+            for comment_num, comment_text in comments.items():
+                sexp.append([sexpdata.Symbol("comment"), comment_num, comment_text])
+        
+        return sexp
+
+    def _symbol_to_sexp(self, symbol_data: Dict[str, Any], schematic_uuid: str = None) -> List[Any]:
+        """Convert symbol to S-expression."""
+        sexp = [sexpdata.Symbol("symbol")]
+
+        if symbol_data.get("lib_id"):
+            sexp.append([sexpdata.Symbol("lib_id"), symbol_data["lib_id"]])
+
+        # Add position and rotation (preserve original format)
+        pos = symbol_data.get("position", Point(0, 0))
+        rotation = symbol_data.get("rotation", 0)
+        # Format numbers as integers if they are whole numbers
+        x = int(pos.x) if pos.x == int(pos.x) else pos.x
+        y = int(pos.y) if pos.y == int(pos.y) else pos.y
+        r = int(rotation) if rotation == int(rotation) else rotation
+        # Always include rotation for format consistency with KiCAD
+        sexp.append([sexpdata.Symbol("at"), x, y, r])
+
+        # Add unit (required by KiCAD)
+        unit = symbol_data.get("unit", 1)
+        sexp.append([sexpdata.Symbol("unit"), unit])
+
+        # Add simulation and board settings (required by KiCAD)
+        sexp.append([sexpdata.Symbol("exclude_from_sim"), "no"])
+        sexp.append([sexpdata.Symbol("in_bom"), "yes" if symbol_data.get("in_bom", True) else "no"])
+        sexp.append([sexpdata.Symbol("on_board"), "yes" if symbol_data.get("on_board", True) else "no"])
+        sexp.append([sexpdata.Symbol("dnp"), "no"])
+        sexp.append([sexpdata.Symbol("fields_autoplaced"), "yes"])
+
+        if symbol_data.get("uuid"):
+            sexp.append([sexpdata.Symbol("uuid"), symbol_data["uuid"]])
+
+        # Add properties with proper positioning and effects
+        lib_id = symbol_data.get("lib_id", "")
+        is_power_symbol = "power:" in lib_id
+        
+        if symbol_data.get("reference"):
+            # Power symbol references should be hidden by default
+            ref_hide = is_power_symbol
+            ref_prop = self._create_property_with_positioning(
+                "Reference", symbol_data["reference"], pos, 0, "left", hide=ref_hide
+            )
+            sexp.append(ref_prop)
+            
+        if symbol_data.get("value"):
+            # Power symbol values need different positioning 
+            if is_power_symbol:
+                val_prop = self._create_power_symbol_value_property(
+                    symbol_data["value"], pos, lib_id
+                )
+            else:
+                val_prop = self._create_property_with_positioning(
+                    "Value", symbol_data["value"], pos, 1, "left"
+                )
+            sexp.append(val_prop)
+            
+        footprint = symbol_data.get("footprint")
+        if footprint is not None:  # Include empty strings but not None
+            fp_prop = self._create_property_with_positioning(
+                "Footprint", footprint, pos, 2, "left", hide=True
+            )
+            sexp.append(fp_prop)
+
+        for prop_name, prop_value in symbol_data.get("properties", {}).items():
+            escaped_value = str(prop_value).replace('"', '\\"')
+            prop = self._create_property_with_positioning(
+                prop_name, escaped_value, pos, 3, "left", hide=True
+            )
+            sexp.append(prop)
+
+        # Add pin UUID assignments (required by KiCAD)  
+        for pin in symbol_data.get("pins", []):
+            pin_uuid = str(uuid.uuid4())
+            # Ensure pin number is a string for proper quoting
+            pin_number = str(pin.number)
+            sexp.append([sexpdata.Symbol("pin"), pin_number, [sexpdata.Symbol("uuid"), pin_uuid]])
+
+        # Add instances section (required by KiCAD)
+        project_name = "simple_circuit"  # TODO: Get from schematic context
+        root_uuid = schematic_uuid or symbol_data.get("root_uuid", str(uuid.uuid4()))
+        logger.debug(f"🔧 Using UUID {root_uuid} for component {symbol_data.get('reference', 'unknown')}")
+        logger.debug(f"🔧 Component properties keys: {list(symbol_data.get('properties', {}).keys())}")
+        sexp.append([
+            sexpdata.Symbol("instances"),
+            [sexpdata.Symbol("project"), project_name,
+             [sexpdata.Symbol("path"), f"/{root_uuid}",
+              [sexpdata.Symbol("reference"), symbol_data.get("reference", "U?")],
+              [sexpdata.Symbol("unit"), symbol_data.get("unit", 1)]]]
+        ])
+
+        return sexp
+
+    def _create_property_with_positioning(self, prop_name: str, prop_value: str, 
+                                        component_pos: Point, offset_index: int, 
+                                        justify: str = "left", hide: bool = False) -> List[Any]:
+        """Create a property with proper positioning and effects like KiCAD."""
+        # Calculate property position relative to component
+        # Based on KiCAD's positioning: Reference above component, Value below
+        prop_x = component_pos.x + 2.54  # Standard offset to the right
+        
+        if prop_name == "Reference":
+            prop_y = component_pos.y - 1.27  # Reference above component
+        elif prop_name == "Value":
+            prop_y = component_pos.y + 1.27  # Value below component  
+        else:
+            prop_y = component_pos.y + (1.27 * (offset_index + 1))  # Other properties below
+        
+        prop_sexp = [
+            sexpdata.Symbol("property"), 
+            prop_name, 
+            prop_value,
+            [sexpdata.Symbol("at"), 
+             round(prop_x, 4) if prop_x != int(prop_x) else int(prop_x),
+             round(prop_y, 4) if prop_y != int(prop_y) else int(prop_y), 
+             0],
+            [sexpdata.Symbol("effects"),
+             [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
+             [sexpdata.Symbol("justify"), sexpdata.Symbol(justify)]]
+        ]
+        
+        if hide:
+            prop_sexp[4].append([sexpdata.Symbol("hide"), sexpdata.Symbol("yes")])
+            
+        return prop_sexp
+
+    def _create_power_symbol_value_property(self, value: str, component_pos: Point, lib_id: str) -> List[Any]:
+        """Create Value property for power symbols with correct positioning."""
+        # Power symbols have different value positioning based on type
+        if "GND" in lib_id:
+            # GND value goes below the symbol
+            prop_x = component_pos.x
+            prop_y = component_pos.y + 5.08  # Below GND symbol
+        elif "+3.3V" in lib_id or "VDD" in lib_id:
+            # Positive voltage values go below the symbol  
+            prop_x = component_pos.x
+            prop_y = component_pos.y - 5.08  # Above symbol (negative offset)
+        else:
+            # Default power symbol positioning
+            prop_x = component_pos.x
+            prop_y = component_pos.y + 3.556
+        
+        prop_sexp = [
+            sexpdata.Symbol("property"), 
+            "Value", 
+            value,
+            [sexpdata.Symbol("at"), 
+             round(prop_x, 4) if prop_x != int(prop_x) else int(prop_x),
+             round(prop_y, 4) if prop_y != int(prop_y) else int(prop_y), 
+             0],
+            [sexpdata.Symbol("effects"),
+             [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]]]
+        ]
+        
+        return prop_sexp
+
+    def _wire_to_sexp(self, wire_data: Dict[str, Any]) -> List[Any]:
+        """Convert wire to S-expression."""
+        sexp = [sexpdata.Symbol("wire")]
+        
+        # Add points (pts section)
+        points = wire_data.get("points", [])
+        if len(points) >= 2:
+            pts_sexp = [sexpdata.Symbol("pts")]
+            for point in points:
+                if isinstance(point, dict):
+                    x, y = point["x"], point["y"]
+                elif isinstance(point, (list, tuple)) and len(point) >= 2:
+                    x, y = point[0], point[1]
+                else:
+                    # Assume it's a Point object
+                    x, y = point.x, point.y
+                
+                # Format coordinates properly (avoid unnecessary .0 for integers)
+                if isinstance(x, float) and x.is_integer():
+                    x = int(x)
+                if isinstance(y, float) and y.is_integer():
+                    y = int(y)
+                    
+                pts_sexp.append([sexpdata.Symbol("xy"), x, y])
+            sexp.append(pts_sexp)
+        
+        # Add stroke information
+        stroke_width = wire_data.get("stroke_width", 0)
+        stroke_type = wire_data.get("stroke_type", "default")
+        stroke_sexp = [sexpdata.Symbol("stroke")]
+        
+        # Format stroke width (use int for 0, preserve float for others)
+        if isinstance(stroke_width, float) and stroke_width == 0.0:
+            stroke_width = 0
+        
+        stroke_sexp.append([sexpdata.Symbol("width"), stroke_width])
+        stroke_sexp.append([sexpdata.Symbol("type"), sexpdata.Symbol(stroke_type)])
+        sexp.append(stroke_sexp)
+        
+        # Add UUID
+        if "uuid" in wire_data:
+            sexp.append([sexpdata.Symbol("uuid"), wire_data["uuid"]])
+        
+        return sexp
+
+    def _junction_to_sexp(self, junction_data: Dict[str, Any]) -> List[Any]:
+        """Convert junction to S-expression."""
+        sexp = [sexpdata.Symbol("junction")]
+        
+        # Add position
+        pos = junction_data["position"]
+        if isinstance(pos, dict):
+            x, y = pos["x"], pos["y"]
+        elif isinstance(pos, (list, tuple)) and len(pos) >= 2:
+            x, y = pos[0], pos[1]
+        else:
+            # Assume it's a Point object
+            x, y = pos.x, pos.y
+        
+        # Format coordinates properly
+        if isinstance(x, float) and x.is_integer():
+            x = int(x)
+        if isinstance(y, float) and y.is_integer():
+            y = int(y)
+        
+        sexp.append([sexpdata.Symbol("at"), x, y])
+        
+        # Add diameter
+        diameter = junction_data.get("diameter", 0)
+        sexp.append([sexpdata.Symbol("diameter"), diameter])
+        
+        # Add color (RGBA)
+        color = junction_data.get("color", (0, 0, 0, 0))
+        if isinstance(color, (list, tuple)) and len(color) >= 4:
+            sexp.append([sexpdata.Symbol("color"), color[0], color[1], color[2], color[3]])
+        else:
+            sexp.append([sexpdata.Symbol("color"), 0, 0, 0, 0])
+        
+        # Add UUID
+        if "uuid" in junction_data:
+            sexp.append([sexpdata.Symbol("uuid"), junction_data["uuid"]])
+        
+        return sexp
+
+    def _label_to_sexp(self, label_data: Dict[str, Any]) -> List[Any]:
+        """Convert local label to S-expression."""
+        sexp = [sexpdata.Symbol("label"), label_data["text"]]
+        
+        # Add position
+        pos = label_data["position"]
+        x, y = pos["x"], pos["y"]
+        rotation = label_data.get("rotation", 0)
+        
+        # Format coordinates properly
+        if isinstance(x, float) and x.is_integer():
+            x = int(x)
+        if isinstance(y, float) and y.is_integer():
+            y = int(y)
+            
+        sexp.append([sexpdata.Symbol("at"), x, y, rotation])
+        
+        # Add effects (font properties)
+        size = label_data.get("size", 1.27)
+        effects = [sexpdata.Symbol("effects")]
+        font = [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), size, size]]
+        effects.append(font)
+        effects.append([sexpdata.Symbol("justify"), sexpdata.Symbol("left"), sexpdata.Symbol("bottom")])
+        sexp.append(effects)
+        
+        # Add UUID
+        if "uuid" in label_data:
+            sexp.append([sexpdata.Symbol("uuid"), label_data["uuid"]])
+        
+        return sexp
+
+    def _hierarchical_label_to_sexp(self, hlabel_data: Dict[str, Any]) -> List[Any]:
+        """Convert hierarchical label to S-expression."""
+        sexp = [sexpdata.Symbol("hierarchical_label"), hlabel_data["text"]]
+        
+        # Add shape
+        shape = hlabel_data.get("shape", "input")
+        sexp.append([sexpdata.Symbol("shape"), sexpdata.Symbol(shape)])
+        
+        # Add position
+        pos = hlabel_data["position"]
+        x, y = pos["x"], pos["y"]
+        rotation = hlabel_data.get("rotation", 0)
+        sexp.append([sexpdata.Symbol("at"), x, y, rotation])
+        
+        # Add effects (font properties)
+        size = hlabel_data.get("size", 1.27)
+        effects = [sexpdata.Symbol("effects")]
+        font = [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), size, size]]
+        effects.append(font)
+        effects.append([sexpdata.Symbol("justify"), sexpdata.Symbol("left")])
+        sexp.append(effects)
+        
+        # Add UUID
+        if "uuid" in hlabel_data:
+            sexp.append([sexpdata.Symbol("uuid"), hlabel_data["uuid"]])
+        
+        return sexp
+
+    def _sheet_to_sexp(self, sheet_data: Dict[str, Any], schematic_uuid: str) -> List[Any]:
+        """Convert hierarchical sheet to S-expression."""
+        sexp = [sexpdata.Symbol("sheet")]
+        
+        # Add position
+        pos = sheet_data["position"]
+        x, y = pos["x"], pos["y"]
+        if isinstance(x, float) and x.is_integer():
+            x = int(x)
+        if isinstance(y, float) and y.is_integer():
+            y = int(y)
+        sexp.append([sexpdata.Symbol("at"), x, y])
+        
+        # Add size
+        size = sheet_data["size"]
+        w, h = size["width"], size["height"]
+        sexp.append([sexpdata.Symbol("size"), w, h])
+        
+        # Add basic properties
+        sexp.append([sexpdata.Symbol("exclude_from_sim"), 
+                    sexpdata.Symbol("yes" if sheet_data.get("exclude_from_sim", False) else "no")])
+        sexp.append([sexpdata.Symbol("in_bom"), 
+                    sexpdata.Symbol("yes" if sheet_data.get("in_bom", True) else "no")])
+        sexp.append([sexpdata.Symbol("on_board"), 
+                    sexpdata.Symbol("yes" if sheet_data.get("on_board", True) else "no")])
+        sexp.append([sexpdata.Symbol("dnp"), 
+                    sexpdata.Symbol("yes" if sheet_data.get("dnp", False) else "no")])
+        sexp.append([sexpdata.Symbol("fields_autoplaced"), 
+                    sexpdata.Symbol("yes" if sheet_data.get("fields_autoplaced", True) else "no")])
+        
+        # Add stroke
+        stroke_width = sheet_data.get("stroke_width", 0.1524)
+        stroke_type = sheet_data.get("stroke_type", "solid")
+        stroke_sexp = [sexpdata.Symbol("stroke")]
+        stroke_sexp.append([sexpdata.Symbol("width"), stroke_width])
+        stroke_sexp.append([sexpdata.Symbol("type"), sexpdata.Symbol(stroke_type)])
+        sexp.append(stroke_sexp)
+        
+        # Add fill
+        fill_color = sheet_data.get("fill_color", (0, 0, 0, 0.0))
+        fill_sexp = [sexpdata.Symbol("fill")]
+        fill_sexp.append([sexpdata.Symbol("color"), fill_color[0], fill_color[1], fill_color[2], fill_color[3]])
+        sexp.append(fill_sexp)
+        
+        # Add UUID
+        if "uuid" in sheet_data:
+            sexp.append([sexpdata.Symbol("uuid"), sheet_data["uuid"]])
+        
+        # Add sheet properties (name and filename)
+        name = sheet_data.get("name", "Sheet")
+        filename = sheet_data.get("filename", "sheet.kicad_sch")
+        
+        # Sheetname property
+        name_prop = [sexpdata.Symbol("property"), "Sheetname", name]
+        name_prop.append([sexpdata.Symbol("at"), x, y - 0.7116, 0])  # Above sheet
+        name_prop.append([sexpdata.Symbol("effects"),
+                         [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
+                         [sexpdata.Symbol("justify"), sexpdata.Symbol("left"), sexpdata.Symbol("bottom")]])
+        sexp.append(name_prop)
+        
+        # Sheetfile property  
+        file_prop = [sexpdata.Symbol("property"), "Sheetfile", filename]
+        file_prop.append([sexpdata.Symbol("at"), x, y + h + 0.5754, 0])  # Below sheet
+        file_prop.append([sexpdata.Symbol("effects"),
+                         [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
+                         [sexpdata.Symbol("justify"), sexpdata.Symbol("left"), sexpdata.Symbol("top")]])
+        sexp.append(file_prop)
+        
+        # Add sheet pins if any
+        for pin in sheet_data.get("pins", []):
+            pin_sexp = self._sheet_pin_to_sexp(pin)
+            sexp.append(pin_sexp)
+        
+        # Add instances
+        if schematic_uuid:
+            instances_sexp = [sexpdata.Symbol("instances")]
+            project_name = sheet_data.get("project_name", "")
+            page_number = sheet_data.get("page_number", "2")
+            project_sexp = [sexpdata.Symbol("project"), project_name]
+            path_sexp = [sexpdata.Symbol("path"), f"/{schematic_uuid}"]
+            path_sexp.append([sexpdata.Symbol("page"), page_number])
+            project_sexp.append(path_sexp)
+            instances_sexp.append(project_sexp)
+            sexp.append(instances_sexp)
+        
+        return sexp
+
+    def _sheet_pin_to_sexp(self, pin_data: Dict[str, Any]) -> List[Any]:
+        """Convert sheet pin to S-expression."""
+        pin_sexp = [sexpdata.Symbol("pin"), pin_data["name"], sexpdata.Symbol(pin_data.get("pin_type", "input"))]
+        
+        # Add position
+        pos = pin_data["position"]
+        x, y = pos["x"], pos["y"]
+        rotation = pin_data.get("rotation", 0)
+        pin_sexp.append([sexpdata.Symbol("at"), x, y, rotation])
+        
+        # Add UUID
+        if "uuid" in pin_data:
+            pin_sexp.append([sexpdata.Symbol("uuid"), pin_data["uuid"]])
+        
+        # Add effects
+        size = pin_data.get("size", 1.27)
+        effects = [sexpdata.Symbol("effects")]
+        font = [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), size, size]]
+        effects.append(font)
+        justify = pin_data.get("justify", "right")
+        effects.append([sexpdata.Symbol("justify"), sexpdata.Symbol(justify)])
+        pin_sexp.append(effects)
+        
+        return pin_sexp
+
+    def _text_to_sexp(self, text_data: Dict[str, Any]) -> List[Any]:
+        """Convert text element to S-expression."""
+        sexp = [sexpdata.Symbol("text"), text_data["text"]]
+        
+        # Add exclude_from_sim
+        exclude_sim = text_data.get("exclude_from_sim", False)
+        sexp.append([sexpdata.Symbol("exclude_from_sim"), 
+                    sexpdata.Symbol("yes" if exclude_sim else "no")])
+        
+        # Add position
+        pos = text_data["position"]
+        x, y = pos["x"], pos["y"]
+        rotation = text_data.get("rotation", 0)
+        
+        # Format coordinates properly
+        if isinstance(x, float) and x.is_integer():
+            x = int(x)
+        if isinstance(y, float) and y.is_integer():
+            y = int(y)
+            
+        sexp.append([sexpdata.Symbol("at"), x, y, rotation])
+        
+        # Add effects (font properties)
+        size = text_data.get("size", 1.27)
+        effects = [sexpdata.Symbol("effects")]
+        font = [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), size, size]]
+        effects.append(font)
+        sexp.append(effects)
+        
+        # Add UUID
+        if "uuid" in text_data:
+            sexp.append([sexpdata.Symbol("uuid"), text_data["uuid"]])
+        
+        return sexp
+
+    def _text_box_to_sexp(self, text_box_data: Dict[str, Any]) -> List[Any]:
+        """Convert text box element to S-expression."""
+        sexp = [sexpdata.Symbol("text_box"), text_box_data["text"]]
+        
+        # Add exclude_from_sim
+        exclude_sim = text_box_data.get("exclude_from_sim", False)
+        sexp.append([sexpdata.Symbol("exclude_from_sim"), 
+                    sexpdata.Symbol("yes" if exclude_sim else "no")])
+        
+        # Add position
+        pos = text_box_data["position"]
+        x, y = pos["x"], pos["y"]
+        rotation = text_box_data.get("rotation", 0)
+        
+        # Format coordinates properly
+        if isinstance(x, float) and x.is_integer():
+            x = int(x)
+        if isinstance(y, float) and y.is_integer():
+            y = int(y)
+            
+        sexp.append([sexpdata.Symbol("at"), x, y, rotation])
+        
+        # Add size
+        size = text_box_data["size"]
+        w, h = size["width"], size["height"]
+        sexp.append([sexpdata.Symbol("size"), w, h])
+        
+        # Add margins
+        margins = text_box_data.get("margins", (0.9525, 0.9525, 0.9525, 0.9525))
+        sexp.append([sexpdata.Symbol("margins"), margins[0], margins[1], margins[2], margins[3]])
+        
+        # Add stroke
+        stroke_width = text_box_data.get("stroke_width", 0)
+        stroke_type = text_box_data.get("stroke_type", "solid")
+        stroke_sexp = [sexpdata.Symbol("stroke")]
+        stroke_sexp.append([sexpdata.Symbol("width"), stroke_width])
+        stroke_sexp.append([sexpdata.Symbol("type"), sexpdata.Symbol(stroke_type)])
+        sexp.append(stroke_sexp)
+        
+        # Add fill
+        fill_type = text_box_data.get("fill_type", "none")
+        fill_sexp = [sexpdata.Symbol("fill")]
+        fill_sexp.append([sexpdata.Symbol("type"), sexpdata.Symbol(fill_type)])
+        sexp.append(fill_sexp)
+        
+        # Add effects (font properties and justification)
+        font_size = text_box_data.get("font_size", 1.27)
+        justify_h = text_box_data.get("justify_horizontal", "left")
+        justify_v = text_box_data.get("justify_vertical", "top")
+        
+        effects = [sexpdata.Symbol("effects")]
+        font = [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), font_size, font_size]]
+        effects.append(font)
+        effects.append([sexpdata.Symbol("justify"), sexpdata.Symbol(justify_h), sexpdata.Symbol(justify_v)])
+        sexp.append(effects)
+        
+        # Add UUID
+        if "uuid" in text_box_data:
+            sexp.append([sexpdata.Symbol("uuid"), text_box_data["uuid"]])
+        
+        return sexp
+
+    def _lib_symbols_to_sexp(self, lib_symbols: Dict[str, Any]) -> List[Any]:
+        """Convert lib_symbols to S-expression."""
+        sexp = [sexpdata.Symbol("lib_symbols")]
+        
+        # Add each symbol definition
+        for symbol_name, symbol_def in lib_symbols.items():
+            if isinstance(symbol_def, list):
+                # Raw S-expression data from parsed library file - use directly
+                sexp.append(symbol_def)
+            elif isinstance(symbol_def, dict):
+                # Dictionary format - convert to S-expression
+                symbol_sexp = self._create_basic_symbol_definition(symbol_name)
+                sexp.append(symbol_sexp)
+        
+        return sexp
+    
+    def _create_basic_symbol_definition(self, lib_id: str) -> List[Any]:
+        """Create a basic symbol definition for KiCAD compatibility."""
+        symbol_sexp = [sexpdata.Symbol("symbol"), lib_id]
+        
+        # Add basic symbol properties
+        symbol_sexp.extend([
+            [sexpdata.Symbol("pin_numbers"), [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]],
+            [sexpdata.Symbol("pin_names"), [sexpdata.Symbol("offset"), 0]],
+            [sexpdata.Symbol("exclude_from_sim"), sexpdata.Symbol("no")],
+            [sexpdata.Symbol("in_bom"), sexpdata.Symbol("yes")],
+            [sexpdata.Symbol("on_board"), sexpdata.Symbol("yes")]
+        ])
+        
+        # Add basic properties for the symbol
+        if "R" in lib_id:  # Resistor
+            symbol_sexp.extend([
+                [sexpdata.Symbol("property"), "Reference", "R",
+                 [sexpdata.Symbol("at"), 2.032, 0, 90],
+                 [sexpdata.Symbol("effects"), [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]]]],
+                [sexpdata.Symbol("property"), "Value", "R", 
+                 [sexpdata.Symbol("at"), 0, 0, 90],
+                 [sexpdata.Symbol("effects"), [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]]]],
+                [sexpdata.Symbol("property"), "Footprint", "",
+                 [sexpdata.Symbol("at"), -1.778, 0, 90],
+                 [sexpdata.Symbol("effects"), [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]], [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]]],
+                [sexpdata.Symbol("property"), "Datasheet", "~",
+                 [sexpdata.Symbol("at"), 0, 0, 0],
+                 [sexpdata.Symbol("effects"), [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]], [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]]]
+            ])
+            
+        elif "C" in lib_id:  # Capacitor
+            symbol_sexp.extend([
+                [sexpdata.Symbol("property"), "Reference", "C",
+                 [sexpdata.Symbol("at"), 0.635, 2.54, 0],
+                 [sexpdata.Symbol("effects"), [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]]]],
+                [sexpdata.Symbol("property"), "Value", "C",
+                 [sexpdata.Symbol("at"), 0.635, -2.54, 0],
+                 [sexpdata.Symbol("effects"), [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]]]],
+                [sexpdata.Symbol("property"), "Footprint", "",
+                 [sexpdata.Symbol("at"), 0, -1.27, 0],
+                 [sexpdata.Symbol("effects"), [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]], [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]]],
+                [sexpdata.Symbol("property"), "Datasheet", "~",
+                 [sexpdata.Symbol("at"), 0, 0, 0],
+                 [sexpdata.Symbol("effects"), [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]], [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]]]
+            ])
+        
+        # Add basic graphics and pins (minimal for now)
+        symbol_sexp.append([sexpdata.Symbol("embedded_fonts"), sexpdata.Symbol("no")])
+        
+        return symbol_sexp
+
+    def _parse_sheet_instances(self, item: List[Any]) -> List[Dict[str, Any]]:
+        """Parse sheet_instances section."""
+        sheet_instances = []
+        for sheet_item in item[1:]:  # Skip 'sheet_instances' header
+            if isinstance(sheet_item, list) and len(sheet_item) > 0:
+                sheet_data = {"path": "/", "page": "1"}
+                for element in sheet_item[1:]:  # Skip element header
+                    if isinstance(element, list) and len(element) >= 2:
+                        key = str(element[0]) if isinstance(element[0], sexpdata.Symbol) else str(element[0])
+                        if key == "path":
+                            sheet_data["path"] = element[1]
+                        elif key == "page":
+                            sheet_data["page"] = element[1]
+                sheet_instances.append(sheet_data)
+        return sheet_instances
+
+    def _parse_symbol_instances(self, item: List[Any]) -> List[Any]:
+        """Parse symbol_instances section."""
+        # For now, just return the raw structure minus the header
+        return item[1:] if len(item) > 1 else []
+
+    def _sheet_instances_to_sexp(self, sheet_instances: List[Dict[str, Any]]) -> List[Any]:
+        """Convert sheet_instances to S-expression."""
+        sexp = [sexpdata.Symbol("sheet_instances")]
+        for sheet in sheet_instances:
+            # Create: (path "/" (page "1"))
+            sheet_sexp = [
+                sexpdata.Symbol("path"), sheet.get("path", "/"),
+                [sexpdata.Symbol("page"), str(sheet.get("page", "1"))]
+            ]
+            sexp.append(sheet_sexp)
+        return sexp
+
+    def get_validation_issues(self) -> List[ValidationIssue]:
+        """Get list of validation issues from last parse operation."""
+        return self._validation_issues.copy()
