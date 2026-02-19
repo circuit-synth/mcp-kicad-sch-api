@@ -537,9 +537,10 @@ async def main():
                 
                 try:
                     # Use the kicad-sch-api search functionality
-                    from kicad_sch_api.discovery.search_index import search_components as search_func
-                    
-                    results = search_func(query, library=library, limit=limit)
+                    from kicad_sch_api.discovery import get_search_index
+
+                    search_index = get_search_index()
+                    results = search_index.search(query, library=library, limit=limit)
                     
                     if not results:
                         return [TextContent(
@@ -768,11 +769,15 @@ async def main():
                     info_text += f"• Components: {summary.get('component_count', 0)}\n"
                     info_text += f"• Modified: {summary.get('modified', False)}\n"
                     
-                    # Additional stats if available
+                    # Additional stats
                     if hasattr(current_schematic, 'wires'):
                         info_text += f"• Wires: {len(current_schematic.wires)}\n"
                     if hasattr(current_schematic, 'junctions'):
                         info_text += f"• Junctions: {len(current_schematic.junctions)}\n"
+                    labels = current_schematic._data.get('labels', [])
+                    info_text += f"• Labels: {len(labels)}\n"
+                    lib_syms = current_schematic._data.get('lib_symbols', {})
+                    info_text += f"• Library symbols: {len(lib_syms)}\n"
                     
                     return [TextContent(type="text", text=info_text)]
                 except Exception as e:
@@ -801,7 +806,13 @@ async def main():
                     )]
                 
                 try:
-                    pin_pos = current_schematic.get_component_pin_position(reference, pin_number)
+                    comp = current_schematic.components.get(reference)
+                    if comp is None:
+                        return [TextContent(
+                            type="text",
+                            text=f"❌ Component {reference} not found"
+                        )]
+                    pin_pos = comp.get_pin_position(pin_number)
                     if pin_pos:
                         return [TextContent(
                             type="text",
@@ -837,7 +848,19 @@ async def main():
                     )]
                 
                 try:
-                    label_uuid = current_schematic.add_label_to_pin(reference, pin_number, text, offset)
+                    comp = current_schematic.components.get(reference)
+                    if comp is None:
+                        return [TextContent(
+                            type="text",
+                            text=f"❌ Component {reference} not found"
+                        )]
+                    pin_pos = comp.get_pin_position(pin_number)
+                    if pin_pos is None:
+                        return [TextContent(
+                            type="text",
+                            text=f"❌ Pin {pin_number} not found on component {reference}"
+                        )]
+                    label_uuid = current_schematic.add_label(text, (pin_pos.x + offset, pin_pos.y))
                     return [TextContent(
                         type="text",
                         text=f"✅ Added label '{text}' to {reference} pin {pin_number} (UUID: {label_uuid})"
@@ -868,7 +891,22 @@ async def main():
                     )]
                 
                 try:
-                    label_uuids = current_schematic.connect_pins_with_labels(comp1_ref, pin1, comp2_ref, pin2, net_name)
+                    label_uuids = []
+                    for ref, pin in [(comp1_ref, pin1), (comp2_ref, pin2)]:
+                        comp = current_schematic.components.get(ref)
+                        if comp is None:
+                            return [TextContent(
+                                type="text",
+                                text=f"❌ Component {ref} not found"
+                            )]
+                        pin_pos = comp.get_pin_position(pin)
+                        if pin_pos is None:
+                            return [TextContent(
+                                type="text",
+                                text=f"❌ Pin {pin} not found on component {ref}"
+                            )]
+                        uuid = current_schematic.add_label(net_name, (pin_pos.x, pin_pos.y))
+                        label_uuids.append(uuid)
                     return [TextContent(
                         type="text",
                         text=f"✅ Connected {comp1_ref}:{pin1} to {comp2_ref}:{pin2} with net '{net_name}' ({len(label_uuids)} labels created)"
@@ -894,11 +932,21 @@ async def main():
                     )]
                 
                 try:
-                    pins = current_schematic.list_component_pins(reference)
+                    comp = current_schematic.components.get(reference)
+                    if comp is None:
+                        return [TextContent(
+                            type="text",
+                            text=f"❌ Component {reference} not found"
+                        )]
+                    pins = comp.pins
                     if pins:
                         pins_text = f"📍 {reference} pins:\n\n"
-                        for pin_num, pin_pos in pins:
-                            pins_text += f"• Pin {pin_num}: ({pin_pos.x:.3f}, {pin_pos.y:.3f})\n"
+                        for pin in pins:
+                            pin_pos = comp.get_pin_position(pin.number)
+                            if pin_pos:
+                                pins_text += f"• Pin {pin.number} ({pin.name}): ({pin_pos.x:.3f}, {pin_pos.y:.3f})\n"
+                            else:
+                                pins_text += f"• Pin {pin.number} ({pin.name}): position unknown\n"
                         return [TextContent(type="text", text=pins_text)]
                     else:
                         return [TextContent(

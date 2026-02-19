@@ -1,1 +1,2 @@
+kicad_sch_api
 mcp_kicad_sch_api

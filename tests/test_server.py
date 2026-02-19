@@ -30,7 +30,7 @@ async def test_create_schematic():
 def test_module_version():
     """Test module has version."""
     from mcp_kicad_sch_api import __version__
-    assert __version__ == "0.1.0"
+    assert __version__ == "0.2.2"
 
 
 def test_main_import():

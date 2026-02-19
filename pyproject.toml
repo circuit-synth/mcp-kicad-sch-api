@@ -35,7 +35,7 @@ requires-python = ">=3.10"
 dependencies = [
     "click>=8.1.7",
     "mcp>=1.0.0",
-    "kicad-sch-api>=0.1.7",
+    "sexpdata>=1.0.0",
 ]
 
 [project.scripts]
@@ -64,7 +64,7 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["mcp_kicad_sch_api*"]
+include = ["mcp_kicad_sch_api*", "kicad_sch_api*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
