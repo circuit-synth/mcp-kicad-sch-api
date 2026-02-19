@@ -15,7 +15,6 @@ import sys
 # Add src to path for testing
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from mcp_kicad_sch_api.server import handle_call_tool
 import kicad_sch_api as ksa
 
 
